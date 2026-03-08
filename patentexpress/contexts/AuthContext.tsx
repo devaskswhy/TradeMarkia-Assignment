@@ -14,7 +14,7 @@ import {
     signOut as firebaseSignOut,
     User,
 } from "firebase/auth";
-import { doc, getDoc, setDoc, serverTimestamp } from "firebase/firestore";
+import { doc, getDoc, getDocFromServer, setDoc, serverTimestamp } from "firebase/firestore";
 import { auth, db } from "@/lib/firebase/client";
 import type { UserProfile } from "@/lib/firebase/types";
 
@@ -50,6 +50,7 @@ interface AuthContextValue {
     signInWithGoogle: () => Promise<void>;
     signOut: () => Promise<void>;
     setDisplayName: (name: string) => Promise<void>;
+    authError: string | null;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -65,10 +66,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const [pendingUid, setPendingUid] = useState<string | null>(null);
     const [pendingEmail, setPendingEmail] = useState<string | null>(null);
     const [pendingPhoto, setPendingPhoto] = useState<string | null>(null);
+    const [authError, setAuthError] = useState<string | null>(null);
 
     // ── On mount: subscribe to Firebase auth state ──
     useEffect(() => {
         const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
+            // Clear any previous errors on state change
+            if (authError) setAuthError(null);
+
             setUser(firebaseUser);
 
             if (!firebaseUser) {
@@ -79,7 +84,33 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
             try {
                 const profileRef = doc(db, "users", firebaseUser.uid);
-                const profileSnap = await getDoc(profileRef);
+
+                // Firestore sometimes throws "offline" instantly on localhost due to fast refresh reconnects.
+                // We add a single retry with a 1.5s delay and use getDocFromServer to force bypassing local cache states.
+                let profileSnap;
+                try {
+                    profileSnap = await getDocFromServer(profileRef);
+                } catch (initialErr: any) {
+                    if (initialErr?.code === "unavailable" || initialErr?.message?.includes("offline")) {
+                        console.warn("[AuthContext] Firestore offline, retrying in 1.5s...");
+                        await new Promise(r => setTimeout(r, 1500));
+                        try {
+                            profileSnap = await getDocFromServer(profileRef);
+                        } catch (secondErr: any) {
+                            if (secondErr?.code === "unavailable" || secondErr?.message?.includes("offline")) {
+                                throw new Error(
+                                    "🚨 Firestore Connection Failed (Offline). " +
+                                    "1) Check if your internet is working and turn off AdBlockers. " +
+                                    "2) CRITICAL: Did you click 'Create Database' under 'Firestore Database' in the Firebase Console? " +
+                                    "If you don't have a Firestore Database provisioned, it will block connections."
+                                );
+                            }
+                            throw secondErr;
+                        }
+                    } else {
+                        throw initialErr;
+                    }
+                }
 
                 if (profileSnap.exists()) {
                     setUserProfile(profileSnap.data() as UserProfile);
@@ -91,8 +122,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                     setPendingPhoto(firebaseUser.photoURL ?? null);
                     setNeedsDisplayName(true);
                 }
-            } catch (err) {
+            } catch (err: any) {
                 console.error("[AuthContext] Error fetching user profile:", err);
+                if (err?.code === "permission-denied") {
+                    setAuthError(
+                        "🔒 Firestore blocked access: Your database rules are set to deny reads/writes. " +
+                        "Go to the Firebase Console → Firestore → Rules, and allow read/write."
+                    );
+                } else {
+                    setAuthError(err?.message || "Failed to load user profile.");
+                }
             } finally {
                 setLoading(false);
             }
@@ -101,17 +140,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return () => unsubscribe();
     }, []);
 
-    // ── Sign in with Google ──
+    // ── Sign in with Google (Popup) ──
     const signInWithGoogle = useCallback(async () => {
         const provider = new GoogleAuthProvider();
         provider.setCustomParameters({ prompt: "select_account" });
-        setLoading(true);
         try {
             await signInWithPopup(auth, provider);
-            // onAuthStateChanged will handle the rest
-        } catch (err) {
+        } catch (err: any) {
+            // Ignore errors caused by the user closing the popup or clicking multiple times
+            if (err?.code === "auth/popup-closed-by-user" || err?.code === "auth/cancelled-popup-request") {
+                return;
+            }
             console.error("[AuthContext] Google sign-in error:", err);
-            setLoading(false);
+            if (err?.code === "auth/popup-blocked") {
+                setAuthError("Popup blocked by browser. Please allow popups for localhost to sign in.");
+            }
         }
     }, []);
 
@@ -168,6 +211,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 signInWithGoogle,
                 signOut,
                 setDisplayName,
+                authError,
             }}
         >
             {children}

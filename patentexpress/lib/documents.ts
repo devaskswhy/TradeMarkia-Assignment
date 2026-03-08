@@ -19,11 +19,13 @@ import {
     doc,
     getDoc,
     getDocs,
+    onSnapshot,
     orderBy,
     query,
     serverTimestamp,
     setDoc,
     Timestamp,
+    type Unsubscribe,
     updateDoc,
     where,
 } from "firebase/firestore";
@@ -129,12 +131,19 @@ export async function getUserDocuments(
 export async function getDocument(
     docId: string
 ): Promise<SpreadsheetDoc | null> {
-    const docRef = doc(db, DOCUMENTS_COLLECTION, docId);
-    const snap = await getDoc(docRef);
+    try {
+        const docRef = doc(db, DOCUMENTS_COLLECTION, docId);
+        const snap = await getDoc(docRef);
 
-    if (!snap.exists()) return null;
+        if (!snap.exists()) return null;
 
-    return toSpreadsheetDoc(snap.id, snap.data() as Record<string, unknown>);
+        return toSpreadsheetDoc(snap.id, snap.data() as Record<string, unknown>);
+    } catch (error: any) {
+        if (error?.code === "unavailable" || error?.message?.includes("offline")) {
+            throw new Error("You are offline. Please check your internet connection.");
+        }
+        throw error;
+    }
 }
 
 /**
@@ -185,3 +194,46 @@ export async function touchDocument(docId: string): Promise<void> {
     const docRef = doc(db, DOCUMENTS_COLLECTION, docId);
     await updateDoc(docRef, { updatedAt: serverTimestamp() });
 }
+
+/**
+ * Real-time listener for all documents where userId is a collaborator.
+ * Pushes the full sorted list to `callback` on every Firestore change.
+ * Returns an unsubscribe function — call it in useEffect cleanup.
+ *
+ * ```ts
+ * useEffect(() => {
+ *   return subscribeToUserDocuments(uid, setDocs, setError);
+ * }, [uid]);
+ * ```
+ */
+export function subscribeToUserDocuments(
+    userId: string,
+    callback: (docs: SpreadsheetDoc[]) => void,
+    onError?: (err: Error) => void
+): Unsubscribe {
+    if (!userId) {
+        onError?.(new Error("[subscribeToUserDocuments] userId is required."));
+        return () => undefined;
+    }
+
+    const q = query(
+        collection(db, DOCUMENTS_COLLECTION),
+        where("collaborators", "array-contains", userId),
+        orderBy("updatedAt", "desc")
+    );
+
+    return onSnapshot(
+        q,
+        (snapshot) => {
+            const docs = snapshot.docs.map((d) =>
+                toSpreadsheetDoc(d.id, d.data() as Record<string, unknown>)
+            );
+            callback(docs);
+        },
+        (err) => {
+            console.error("[subscribeToUserDocuments]", err);
+            onError?.(err);
+        }
+    );
+}
+

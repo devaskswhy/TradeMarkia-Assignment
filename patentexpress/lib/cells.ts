@@ -77,6 +77,7 @@ interface RtdbCellPayload {
     formatted?: CellFormatting;
     updatedAt: number;
     updatedBy: string;
+    sessionId?: string;
 }
 
 // ─── Path helpers ─────────────────────────────────────────────────────────────
@@ -114,6 +115,7 @@ export async function writeCell(
         updatedBy,
         ...(data.formula !== undefined && { formula: data.formula }),
         ...(data.formatted !== undefined && { formatted: data.formatted }),
+        ...(data.sessionId !== undefined && { sessionId: data.sessionId }),
     };
 
     await set(cellRef(docId, cellKey), payload);
@@ -139,6 +141,7 @@ export async function writeCells(
             updatedBy,
             ...(data.formula !== undefined && { formula: data.formula }),
             ...(data.formatted !== undefined && { formatted: data.formatted }),
+            ...(data.sessionId !== undefined && { sessionId: data.sessionId }),
         };
     }
 
@@ -181,6 +184,7 @@ export async function fetchAllCells(
             value: payload.value,
             ...(payload.formula !== undefined && { formula: payload.formula }),
             ...(payload.formatted !== undefined && { formatted: payload.formatted }),
+            ...(payload.sessionId !== undefined && { sessionId: payload.sessionId }),
         };
     }
 
@@ -215,6 +219,7 @@ export function subscribeToCells(
                 value: payload.value,
                 ...(payload.formula !== undefined && { formula: payload.formula }),
                 ...(payload.formatted !== undefined && { formatted: payload.formatted }),
+                ...(payload.sessionId !== undefined && { sessionId: payload.sessionId }),
             };
         }
 
@@ -294,3 +299,184 @@ export function subscribeToPresence(
         onChange(Object.values(raw));
     });
 }
+
+// ─── Public sheet-level API ───────────────────────────────────────────────────
+// These three functions are the primary interface used by UI components.
+// They have minimal parameter surfaces (no `updatedBy` arg — UID is resolved
+// from the Firebase Auth singleton internally) and full error handling.
+
+/**
+ * Subscribe to all cell changes for a sheet in real time.
+ *
+ * Returns an unsubscribe function — call it in a useEffect cleanup:
+ * ```ts
+ * useEffect(() => {
+ *   const unsub = subscribeToSheet(docId, setCells);
+ *   return () => unsub();
+ * }, [docId]);
+ * ```
+ *
+ * Errors from the RTDB listener are caught and forwarded to `onError`
+ * so the UI can show a toast / fallback rather than silently failing.
+ */
+export function subscribeToSheet(
+    docId: string,
+    callback: (cells: Record<string, CellData>) => void,
+    onError?: (err: Error) => void
+): Unsubscribe {
+    if (!docId) {
+        const err = new Error("[subscribeToSheet] docId must be a non-empty string.");
+        onError?.(err);
+        // Return a no-op unsubscribe
+        return () => undefined;
+    }
+
+    const r = docCellsRef(docId);
+
+    return onValue(
+        r,
+        (snap) => {
+            try {
+                if (!snap.exists()) {
+                    callback({});
+                    return;
+                }
+
+                const raw = snap.val() as Record<string, RtdbCellPayload>;
+                const cells: Record<string, CellData> = {};
+
+                for (const [key, payload] of Object.entries(raw)) {
+                    // Defensively validate the payload so corrupt RTDB data
+                    // doesn't crash the whole grid.
+                    if (typeof payload?.value !== "string") continue;
+
+                    cells[key] = {
+                        value: payload.value,
+                        ...(typeof payload.formula === "string" && {
+                            formula: payload.formula,
+                        }),
+                        ...(payload.formatted != null && {
+                            formatted: payload.formatted,
+                        }),
+                        ...(payload.sessionId != null && {
+                            sessionId: payload.sessionId,
+                        }),
+                    };
+                }
+
+                callback(cells);
+            } catch (err) {
+                const error =
+                    err instanceof Error
+                        ? err
+                        : new Error("[subscribeToSheet] Unknown error processing snapshot.");
+                console.error(error);
+                onError?.(error);
+            }
+        },
+        (rtdbError) => {
+            // onValue's second callback is the permission / network error handler
+            console.error("[subscribeToSheet] RTDB error:", rtdbError);
+            onError?.(rtdbError);
+        }
+    );
+}
+
+/**
+ * Write a single cell value to the sheet.
+ *
+ * - Resolves the current authenticated user's UID automatically.
+ * - Throws a typed error if the user is not signed in or if the write fails.
+ *
+ * ```ts
+ * await updateCell(docId, "B3", { value: "Hello", formula: undefined });
+ * ```
+ */
+export async function updateCell(
+    docId: string,
+    cellId: string,
+    data: CellData
+): Promise<void> {
+    if (!docId) throw new Error("[updateCell] docId is required.");
+    if (!cellId) throw new Error("[updateCell] cellId is required.");
+
+    // Resolve the current user from the Firebase Auth singleton
+    const { auth: firebaseAuth } = await import("@/lib/firebase/client");
+    const uid = firebaseAuth.currentUser?.uid;
+    if (!uid) throw new Error("[updateCell] No authenticated user.");
+
+    const payload: RtdbCellPayload = {
+        value: data.value,
+        updatedAt: Date.now(),
+        updatedBy: uid,
+        ...(data.formula !== undefined && { formula: data.formula }),
+        ...(data.formatted !== undefined && { formatted: data.formatted }),
+        ...(data.sessionId !== undefined && { sessionId: data.sessionId }),
+    };
+
+    try {
+        await set(cellRef(docId, cellId), payload);
+    } catch (err) {
+        const message =
+            err instanceof Error ? err.message : "Unknown RTDB write error.";
+        throw new Error(`[updateCell] Failed to write cell ${cellId}: ${message}`);
+    }
+}
+
+/**
+ * Atomically write multiple cells in a single RTDB multi-path update.
+ *
+ * All paths are written in one round-trip — either all succeed or all fail.
+ * Pass an empty object to no-op gracefully (no network call made).
+ *
+ * ```ts
+ * await batchUpdateCells(docId, {
+ *   A1: { value: "Name" },
+ *   B1: { value: "Score" },
+ *   A2: { value: "Alice", formula: undefined },
+ * });
+ * ```
+ */
+export async function batchUpdateCells(
+    docId: string,
+    updates: Record<string, CellData>
+): Promise<void> {
+    if (!docId) throw new Error("[batchUpdateCells] docId is required.");
+
+    const entries = Object.entries(updates);
+    if (entries.length === 0) return; // nothing to do
+
+    // Resolve the current user from the Firebase Auth singleton
+    const { auth: firebaseAuth } = await import("@/lib/firebase/client");
+    const uid = firebaseAuth.currentUser?.uid;
+    if (!uid) throw new Error("[batchUpdateCells] No authenticated user.");
+
+    const now = Date.now();
+
+    // Build a flat multi-path update object keyed by full RTDB paths.
+    // RTDB's `update(rootRef, paths)` writes all paths atomically.
+    const rtdbUpdates: Record<string, RtdbCellPayload> = {};
+
+    for (const [cellId, data] of entries) {
+        if (!cellId) continue; // skip empty keys defensively
+        rtdbUpdates[`cells/${docId}/${cellId}`] = {
+            value: data.value,
+            updatedAt: now,
+            updatedBy: uid,
+            ...(data.formula !== undefined && { formula: data.formula }),
+            ...(data.formatted !== undefined && { formatted: data.formatted }),
+            ...(data.sessionId !== undefined && { sessionId: data.sessionId }),
+        };
+    }
+
+    try {
+        await update(ref(rtdb), rtdbUpdates);
+    } catch (err) {
+        const message =
+            err instanceof Error ? err.message : "Unknown RTDB batch error.";
+        throw new Error(
+            `[batchUpdateCells] Failed to write ${entries.length} cells: ${message}`
+        );
+    }
+}
+

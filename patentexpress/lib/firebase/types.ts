@@ -13,6 +13,7 @@ export interface CellData {
     value: string;
     formula?: string;
     formatted?: CellFormatting;
+    sessionId?: string;
 }
 
 // ─── User ─────────────────────────────────────────────────────────────────────
